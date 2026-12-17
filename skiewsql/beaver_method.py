@@ -7,6 +7,7 @@ Structure is a direct port of sf_method.py (Snowflake):
 Configs (identical semantics to realrun.py / sf_method.py): B (verify=0) = faithful AV-SQL baseline (no memory. Registry reset each question). A (verify>0) = online memory from empty. S (verify>0 + seed_dir) = cold-start seed then online growth.  ← the best setting."""
 from __future__ import annotations
 from skiewsql.prompt_loader import load_prompt
+from skiewsql.evidence import review_reused
 
 EXISTING_VIEWS = load_prompt("shared/existing_views.txt")
 
@@ -763,15 +764,10 @@ def run(splits, limit, verify, max_views, model, tag, seed_dir="",
         correct_b = bool(correct)
         # Layer-4 learning + honest (non-trivial) negative-reuse flag
         used_nontrivial = any(not sqlview.is_trivial_projection(s) for s in reused_specs)
-        for nm in reused_names:
-            v = g.views.get(nm)
-            if v is None:
-                continue
-            if correct_b and t["question"] not in v.validated_on:
-                v.validated_on = (v.validated_on + [t["question"]])[-10:]
-            elif (not correct_b) and t["question"] not in v.counter_examples:
-                v.counter_examples = (v.counter_examples + [t["question"]])[-10:]
-        rows.append({"instance_id": t["instance_id"], "db": db, "split": t["split"],
+        skill_labels = review_reused(llm, g, reused_names, t["question"], composed,
+                                     df is not None, "mysql")
+        rows.append({"skill_labels": skill_labels, "label_source": "llm_judge",
+                     "instance_id": t["instance_id"], "db": db, "split": t["split"],
                      "correct": correct_b, "reused": reused, "seed_reused": seed_reused,
                      "generated": gen, "verify_reject": vrej, "registry_views": g.n_views(),
                      "architecture_route": architecture_route,

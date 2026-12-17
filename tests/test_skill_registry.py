@@ -417,6 +417,22 @@ def test_port_requires_identical_table_interface():
 # --------------------------------------------------------------------------- #
 # Credit assignment
 # --------------------------------------------------------------------------- #
+@pytest.mark.parametrize("dialect", ["sqlite", "mysql", "postgres", "snowflake"])
+def test_review_only_executed_unchanged_views(dialect):
+    g = SkillRegistry("db")
+    for name in ("active_cte", "unused_cte"):
+        g.add_view(ViewSpec(name, "SEL", "SELECT amount FROM events_table", [], [], []))
+    names = list(g.views)
+    sql = sqlview.compose_sql(g, names, "SELECT SUM(amount) FROM active_cte")
+    llm = Fake({"reuse_judge": '{"verdict":"UNKNOWN","reason":"Missing context"}'})
+    assert evidence.review_reused(llm, g, names, "Total?", sql, False, dialect) == {}
+    changed = sql.replace("SELECT amount FROM", "SELECT 2 AS amount FROM")
+    assert evidence.review_reused(llm, g, names, "Total?", changed, True, dialect) == {}
+    assert evidence.review_reused(llm, g, names, "Total?", sql, True, dialect) == {"active_cte": None}
+    assert llm.calls == ["reuse_judge"]
+    assert all(not v.validated_on and not v.counter_examples for v in g.views.values())
+
+
 def test_credit_only_for_ctes_the_outer_query_reads():
     g = SkillRegistry("db")
     g.add_view(ViewSpec("base", "SEL", "SELECT entity_id, amount FROM events_table", [], [], []))
@@ -474,6 +490,7 @@ def test_prefetch_grounds_hits_before_skipping_alignment():
 # End to end through realrun (fake LLM, in-memory SQLite)
 # --------------------------------------------------------------------------- #
 HARD = {
+    "reuse_judge": json.dumps({"verdict": "VALID", "reason": "Matches the requested subgoal."}),
     "rewrite": json.dumps({"task": "total done amount", "required_outputs": ["total"]}),
     "difficulty": json.dumps({"difficulty": "hard", "relevant_tables": ["events_table"],
                               "independent_grains": 2, "needs_dependent_relations": True,
@@ -527,10 +544,32 @@ def _run(llm, registry, con, q, scope, gold, *, use_memory=True, ledger=None, ep
                                 architecture="auto", registry_cfg=reg)
     ctx = r.pop("_learn")
     if use_memory:
-        r.update(realrun._learn(llm, registry, con, datasets.render_schema(con), q, r, ctx, reg, label_free=False,
-                                scorer=scorer, ledger=ledger, episodes=episodes))
+        r.update(realrun._learn(llm, registry, con, datasets.render_schema(con), q, r, ctx, reg,
+                                ledger=ledger, episodes=episodes))
         realrun._drop_uncommitted(registry, before)
     return r
+
+
+@pytest.mark.parametrize("gold", [[(15,)], [(999,)]])
+def test_judge_feedback_independent_of_benchmark(gold):
+    con = make_db()
+    scope = contracts.make_scope(con, "db")
+    registry = SkillRegistry("db")
+
+    def judge(user):
+        payload = json.loads(user)
+        assert "999" not in user
+        verdict = "INVALID" if payload["target_cte"] == "done_events" else "VALID"
+        return json.dumps({"verdict": verdict, "reason": "Mock per-view feedback"})
+
+    llm = Fake(dict(HARD, reuse_judge=judge))
+    _run(llm, registry, con, datasets.Question("q1", "db", "Total completed amount?", ""), scope, gold)
+    q = datasets.Question("q2", "db", "Total completed amount again?", "")
+    row = _run(llm, registry, con, q, scope, gold)
+    assert row["correct"] == (gold == [(15,)])
+    assert row["skill_labels"] == {"done_events": False, "entity_totals": True}
+    assert q.question in registry.views["done_events"].counter_examples
+    assert q.question in registry.views["entity_totals"].validated_on
 
 
 def test_hard_route_grows_registry_then_reuses_before_alignment():
@@ -554,8 +593,8 @@ def test_hard_route_grows_registry_then_reuses_before_alignment():
     assert r2["prefetch_ungrounded"] == 0
     assert r2["reused"] == 2 and r2["generated"] == 0
     assert set(r2["reuse_executed"]) == {"done_events", "entity_totals"}
-    # the regenerated done_events drops the filter -> total 19 -> the reuse was causal
-    assert r2["ablation"]["done_events"] == "causal_win"
+    # Regeneration changes the total. The judge supplies the direction of feedback.
+    assert r2["ablation"]["done_events"] == "divergent"
     assert registry.views["done_events"].evidence["positive"] == 1
     assert "Total completed amount again?" in registry.views["done_events"].validated_on
     assert len(episodes.records) == 2 and episodes.records[1]["executed"]
@@ -666,7 +705,7 @@ def test_run_config_defaults_to_registry_and_persists_ledger_and_episodes(tmp_pa
     assert evidence.JsonlStore.load(str(grown / "regtest_db.ledger.jsonl"))
     summary = realrun.summarize("A", rows, sizes, {"total_tokens": 0, "by_tag": {}})
     assert summary["alignment_calls_total"] == 4 and summary["prefetch_hits"] == 2   # 2 subgoals x 1 chunk, then 2 groundings
-    assert summary["skills_admitted"] == 2 and summary["causal_positive_reuse_count"] == 1
+    assert summary["skills_admitted"] == 2 and summary["divergent_reuse_count"] == 1
     reloaded = sqlview.load_registry(str(grown / "regtest_db.json"))
     assert all(v.status == "active" for v in reloaded.views.values())
 

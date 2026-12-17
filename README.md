@@ -111,6 +111,20 @@ Run records are written under `skiewsql/results_real/runs/`. Reusable registry J
 
 The default final synthesis is single-candidate (`K=1`). `--self_consistency N` requests independently derived final candidates when an experiment needs semantic revision and execution-result voting. Skill generation is still performed once per chunk.
 
+### Evaluate 95% confidence intervals
+
+Run `evaluate/confidence_intervals.py` from the repository root. Install SciPy with `python -m pip install scipy` or use the `evaluation` package extra.
+
+Repeat the Spider command above ten times with distinct tags from `--tag rep01` through `--tag rep10`. Keep the model, configuration, question order and starting registry identical. Start each run independently. Use each run's JSON file containing `rows` and exclude summary files.
+
+```bash
+python evaluate/confidence_intervals.py skiewsql/results_real/runs/sqlite/spider/rep*_spider_A_SkiewSQL.json
+```
+
+The evaluator checks that all ten files cover the same question IDs. It computes execution accuracy (EX) as the percentage of correct questions in each run. The JSON report includes each score, the mean, sample standard deviation, half-width and two-sided 95% Student's t interval across independent runs. The interval measures run-to-run variation on this fixed workload.
+
+For a different number of independent runs, pass `--expected-runs N` with N at least 2. Use `--metric tokens` or `--metric secs` to average that field per question within each run. These metrics exclude separately recorded learning costs.
+
 ## 6. How the registry works
 
 Each database `D` owns one registry `H_D`. Its canonical record is `ViewSpec`:
@@ -131,6 +145,14 @@ For a later question, retrieval proceeds as follows:
 4. **Verify:** select a guaranteed match or abstain. Abstention sends the chunk to fresh generation.
 
 For example, lookups for `RANK`, `university_scores`, `university_id`, `criteria_id`, `year`, and `score` may each return many IDs. Their intersection produces a small candidate set. The full `ViewSpec` is then checked to distinguish “latest score” from “highest score” or “average score.” Index overlap alone never authorizes reuse.
+
+### Feedback on reused skill views
+
+The SQLite, BEAVER, Snowflake and ScienceBenchmark runners use the configured LLM and `templates/agents/reuse_judge_system.txt` to assess each reused CTE referenced unchanged in an executed query. Each eligible view adds one judge call. The judge sees the question, SQL and view metadata. Gold answers remain confined to benchmark evaluation. Initial admission checks are unchanged.
+
+Run rows record `skill_labels` by view name. A valid judgment is `true`, an invalid judgment is `false`, and an abstention is `null`. Abstentions add no positive or negative evidence. In SQLite, `--label_free 1` adds an independent SQL agreement diagnostic. Ablation records whether results diverge. A difference alone cannot identify which SQL is correct.
+
+Start with a fresh registry to exclude feedback from earlier gold-based runs. LLM judgments can still miss semantic errors.
 
 ## 7. Run everything from one script
 

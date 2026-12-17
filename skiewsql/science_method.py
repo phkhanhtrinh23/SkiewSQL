@@ -3,6 +3,7 @@
 Direct Postgres port of beaver_method.py (same A/B/S control flow, reuse/verify/seed logic, honest non-trivial negative-reuse flag). Dialect for generation is PostgreSQL. Each DB's tables live in a named schema, set via search_path so gold + generated unqualified table refs resolve."""
 from __future__ import annotations
 from skiewsql.prompt_loader import load_prompt
+from skiewsql.evidence import review_reused
 
 EXISTING_VIEWS = load_prompt("shared/existing_views.txt")
 
@@ -409,15 +410,10 @@ def run(benchmarks, limit, verify, max_views, model, tag, seed_dir=""):
         correct, serr = score(client, df, t)
         correct_b = bool(correct)
         used_nontrivial = any(not sqlview.is_trivial_projection(s) for s in reused_specs)
-        for nm in reused_names:
-            v = g.views.get(nm)
-            if v is None:
-                continue
-            if correct_b and t["question"] not in v.validated_on:
-                v.validated_on = (v.validated_on + [t["question"]])[-10:]
-            elif (not correct_b) and t["question"] not in v.counter_examples:
-                v.counter_examples = (v.counter_examples + [t["question"]])[-10:]
-        rows.append({"instance_id": t["instance_id"], "db": db, "correct": correct_b,
+        skill_labels = review_reused(llm, g, reused_names, t["question"], composed,
+                                     df is not None, "postgres")
+        rows.append({"skill_labels": skill_labels, "label_source": "llm_judge",
+                     "instance_id": t["instance_id"], "db": db, "correct": correct_b,
                      "reused": reused, "seed_reused": seed_reused, "generated": gen,
                      "verify_reject": vrej, "registry_views": g.n_views(), "seed_views": len(sn),
                      "used_reuse": reused > 0, "negative_reuse": bool(used_nontrivial and not correct_b),

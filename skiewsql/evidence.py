@@ -1,13 +1,13 @@
 """evidence.py — credit assignment, episodes, and the evidence ledger.
 
-A question's outcome is question-level evidence. It becomes skill-level evidence only for skills the executed final SQL actually used. The levels are kept apart:
+The LLM assesses each reused skill in context. Benchmark correctness is recorded separately.
 
     retrieved  -> shortlisted by retrieval for some request
     selected   -> chosen to serve a request
     included   -> defined in the final WITH clause
     referenced -> in the dependency closure of what the outer query reads
     executed   -> referenced, the final SQL executed, and the CTE body is exactly the stored body (a repair that rewrote the CTE breaks the link)
-    causal     -> ablation: regenerating that subgoal changes the outcome (causal_win / causal_loss / neutral)
+    ablation  -> regenerating a subgoal yields neutral, divergent or inconclusive results
 
 Only `executed` skills receive positive or negative outcomes. The final SQL itself is stored as an EPISODE (question, rewrite, subgoals, retrieved / generated skills, final SQL, result signature, correctness, errors and repairs), linked to the skills it used and created. It is not stored as a skill."""
 from __future__ import annotations
@@ -21,7 +21,12 @@ from typing import Dict, List, Optional
 from sqlglot import expressions as exp
 
 from skiewsql import contracts
+from skiewsql.llm import DailyBudgetExhausted
+from skiewsql.prompt_loader import load_prompt
+
 from skiewsql.core import SkillRegistry, ViewSpec
+
+JUDGE_SYS = load_prompt("agents/reuse_judge_system.txt")
 
 LEVELS = ("retrieved", "selected", "included", "referenced", "executed")
 
@@ -150,8 +155,46 @@ def replace_cte_body(final_sql: str, name: str, old_body: str, new_body: str,
     return None
 
 
+def judge_reuse(llm, question, final_sql, spec, dialect="sqlite"):
+    """Judge one unchanged, executed CTE. No benchmark label or reference SQL is supplied."""
+    payload = {"question": question, "dialect": dialect, "final_sql": final_sql,
+               "target_cte": spec.name, "description": spec.description,
+               "grain": spec.grain, "filters": spec.semantic_filters, "outputs": spec.output_columns}
+    try:
+        reply = llm.ask(JUDGE_SYS, json.dumps(payload, default=str), tag="reuse_judge", max_tokens=400)
+        result = json.loads(reply)
+    except DailyBudgetExhausted:
+        raise
+    except (RuntimeError, TypeError, ValueError):
+        return None
+    if not isinstance(result, dict) or not isinstance(result.get("reason"), str) or not result["reason"].strip():
+        return None
+    verdict = result.get("verdict")
+    return verdict == "VALID" if verdict in ("VALID", "INVALID") else None
+
+
+def review_reused(llm, registry, names, question, final_sql, executed, dialect):
+    """Record per-view feedback for runners without a separate evidence ledger."""
+    labels = {}
+    if not names or not executed or not final_sql:
+        return labels
+    credit = assign_credit(registry, final_sql, executed, names, dialect=dialect)
+    for name in dict.fromkeys(names):
+        if not credit.get(name, {}).get("executed"):
+            continue
+        spec = registry.views[name]
+        label = judge_reuse(llm, question, final_sql, spec, dialect)
+        labels[name] = label
+        if label is not None:
+            examples = spec.validated_on if label else spec.counter_examples
+            if question not in examples:
+                examples.append(question)
+                del examples[:-10]
+    return labels
+
+
 def skill_outcome(question_label: Optional[bool], ablation: Optional[str], trivial: bool = False) -> str:
-    """Skill-level outcome for an EXECUTED skill. Ablation, when conclusive, decides. Otherwise the outcome is association with the question label. A trivial projection is never blamed (reading it equals reading its base table)."""
+    """Apply per-view feedback, preserving support for historical causal ablation labels."""
     if ablation == "causal_win":
         return "positive"
     if ablation == "causal_loss":
@@ -251,7 +294,8 @@ class Episode:
     result_signature: Optional[str] = None
     row_count: Optional[int] = None
     correct: Optional[bool] = None
-    label_source: str = "gold"
+    label_source: str = "llm_judge"
+    skill_labels: Dict[str, Optional[bool]] = field(default_factory=dict)
     label: Optional[bool] = None
     errors: List[str] = field(default_factory=list)
     repairs: List[Dict] = field(default_factory=list)

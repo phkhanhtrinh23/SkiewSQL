@@ -531,7 +531,7 @@ def answer_question(llm, embedder, registry, con, full_schema, chunks, vindex, q
         if composed != before_sc:
             repairs.append({"kind": "self_consistency", "changed": True})
 
-    # LABEL-FREE evidence (no gold): when reuse fired, independently re-answer the question WITHOUT the memory (fresh direct SQL) and compare RESULT SETS. Agreement is evidence the reuse was sound. Disagreement flags it as suspect. This replaces the gold-derived signal that L4 / skill-review / dream would otherwise need — which is unavailable in deployment. `None` when the check could not be run (no reuse, no SQL, or the cross-query failed to execute).
+    # Optional independent answer diagnostic. This does not determine skill feedback.
     lf_agree = None
     if label_free and composed is not None and reused > 0:
         try:
@@ -595,15 +595,14 @@ class RegistryConfig:
     n_votes: int = 1                  # Stage-5 selector votes (majority)
     min_confidence: float = 0.6       # a verifier vote counts only at this confidence or above
     risky_votes: int = 3              # minimum votes for JOIN / AGG / WIN / SET / REC candidates
-    ablation: bool = True             # regenerate each executed reused subgoal to test causality
+    ablation: bool = True             # test whether regeneration changes results
     gen_tests: bool = True            # LLM-generated test queries during admission
     promote_final: bool = True        # try to extract a reusable relation from the final SQL
     skill_cards: bool = False         # attach a full skillify card to admitted skills
 
 
-def _ablate(llm, registry, con, full_schema, q, final_sql, final_rows, base, req, per_tables,
-            correct, label_free, scorer):
-    """Answer again with the reused skill's CTE body replaced by a freshly generated view for the same subgoal (same CTE name and interface), keeping the rest of the final SQL identical. Returns causal_win | causal_loss | neutral | divergent (label-free) | inconclusive."""
+def _ablate(llm, registry, con, full_schema, final_sql, final_rows, base, req, per_tables):
+    """Measure whether replacing the skill changes results, without assigning correctness."""
     spec = registry.views[base]
     tables = per_tables.get(req.want_name) or (spec.provenance or {}).get("lineage") or spec.source_tables
     schema = _filtered_schema(con, full_schema, tables)
@@ -626,15 +625,8 @@ def _ablate(llm, registry, con, full_schema, q, final_sql, final_rows, base, req
         alt_rows = datasets.run_sql(con, alt)
     except datasets.ExecError:
         return "inconclusive"
-    if label_free:
-        same = evidence.result_signature(alt_rows) == evidence.result_signature(final_rows)
-        return "neutral" if same else "divergent"
-    alt_ok, _e = scorer(con, alt, q)
-    if correct and not alt_ok:
-        return "causal_win"
-    if (not correct) and alt_ok:
-        return "causal_loss"
-    return "neutral"
+    same = evidence.result_signature(alt_rows) == evidence.result_signature(final_rows)
+    return "neutral" if same else "divergent"
 
 
 def _admit_created(llm, registry, con, full_schema, q, ctx, reg, credit):
@@ -757,7 +749,7 @@ def _promote_final(llm, registry, con, full_schema, q, ctx, reg, final_sql, exec
     return spec.name, "admitted"
 
 
-def _learn(llm, registry, con, full_schema, q, r, ctx, reg, *, label_free, scorer, ledger, episodes):
+def _learn(llm, registry, con, full_schema, q, r, ctx, reg, *, ledger, episodes):
     """After a question is answered and scored: credit only the skills the executed final SQL used, ablate reused ones, update evidence, promote new views, maybe extract a skill from the final SQL, retire net-negative skills, and store the episode. Returns fields merged into the result row."""
     tok0 = USAGE.total
     final_sql = r.get("pred_sql")
@@ -768,7 +760,7 @@ def _learn(llm, registry, con, full_schema, q, r, ctx, reg, *, label_free, score
             executed = True
         except datasets.ExecError as e:
             errors.append(str(e)[:300])
-    label = r.get("lf_agree") if label_free else bool(r.get("correct"))
+    skill_labels = {}
     reqs = {req.want_name: req for req in ctx["reqs"]}
     reuse_info = ctx["reuse_info"]
     retrieved = sorted({n for d in ctx["retrieval"].values() for key in d.get("shortlist", [])
@@ -787,8 +779,8 @@ def _learn(llm, registry, con, full_schema, q, r, ctx, reg, *, label_free, score
             for b in info["base"]:
                 if b in ablation or not credit.get(b, {}).get("executed"):
                     continue
-                ablation[b] = _ablate(llm, registry, con, full_schema, q, final_sql, rows, b, reqs[rname],
-                                      ctx["per_tables"], bool(r.get("correct")), label_free, scorer)
+                ablation[b] = _ablate(llm, registry, con, full_schema, final_sql, rows, b,
+                                      reqs[rname], ctx["per_tables"])
 
     # Skill-level evidence for pre-existing skills (never for views created in this question).
     served = {b: reqs[rn].text for rn, i in reuse_info.items() for b in i["base"]}
@@ -797,14 +789,18 @@ def _learn(llm, registry, con, full_schema, q, r, ctx, reg, *, label_free, score
         spec = registry.views.get(name)
         if spec is None or name in created:
             continue
+        label = None
+        if lv["executed"] and name in reused_bases:
+            label = evidence.judge_reuse(llm, q.question, final_sql, spec)
+            skill_labels[name] = label
         outcome = (evidence.skill_outcome(label, ablation.get(name), sqlview.is_trivial_projection(spec))
                    if lv["executed"] else "none")
         outcomes[name] = outcome
         evidence.update_skill(spec, lv, outcome, served.get(name, ""), q.question, ablation.get(name), q.qid)
         ledger.add({"ts": contracts.now_iso(), "qid": q.qid, "db_id": q.db_id, "question": q.question,
                     "skill_id": spec.skill_id, "name": name, "subgoal": served.get(name, ""),
-                    **lv, "ablation": ablation.get(name), "question_label": label,
-                    "label_source": "label_free" if label_free else "gold", "skill_outcome": outcome})
+                    **lv, "ablation": ablation.get(name), "skill_label": label,
+                    "label_source": "llm_judge", "skill_outcome": outcome})
     for rn, d in ctx["retrieval"].items():
         ledger.add({"ts": contracts.now_iso(), "qid": q.qid, "db_id": q.db_id, "event": "retrieval",
                     "request": rn, **registry_ops.compact_diag(d, examples=20)})
@@ -828,7 +824,7 @@ def _learn(llm, registry, con, full_schema, q, r, ctx, reg, *, label_free, score
         reused=reuse_info, generated=list(ctx["generated"]), final_sql=final_sql, executed=executed,
         result_signature=evidence.result_signature(rows) if rows is not None else None,
         row_count=len(rows) if rows is not None else None, correct=bool(r.get("correct")),
-        label_source="label_free" if label_free else "gold", label=label,
+        label_source="llm_judge", skill_labels=skill_labels,
         errors=errors + [x.get("error", "") for x in ctx["repairs"] if x.get("error")],
         repairs=ctx["repairs"], credit=credit, contributions=contributions,
         ablation=ablation, admitted=admitted)
@@ -838,10 +834,10 @@ def _learn(llm, registry, con, full_schema, q, r, ctx, reg, *, label_free, score
     return {
         "reuse_executed": [n for n in used if n in {b for i in reuse_info.values() for b in i["base"]}],
         "reuse_contributions": contributions,
+        "skill_labels": skill_labels, "label_source": "llm_judge",
         "skill_outcomes": outcomes, "ablation": ablation, "admitted": admitted, "retired": retired,
-        "negative_reuse_referenced": bool(nontrivial_exec and label is False),
-        "causal_negative_reuse": any(v == "causal_loss" for v in ablation.values()),
-        "causal_positive_reuse": any(v == "causal_win" for v in ablation.values()),
+        "negative_reuse_referenced": any(skill_labels.get(n) is False for n in nontrivial_exec),
+        "divergent_reuse": "divergent" in ablation.values(),
         "tokens_learning": USAGE.total - tok0,
     }
 
@@ -994,8 +990,7 @@ def run_config(name, by_db, *, use_memory, use_guard, tau, model, max_views, db_
                 if ctx is not None:
                     signal.alarm(PER_QUESTION_TIMEOUT)
                     try:
-                        r.update(_learn(llm, registry, con, full_schema, q, r, ctx, reg, label_free=label_free,
-                                        scorer=scorer, ledger=ledger, episodes=episodes))
+                        r.update(_learn(llm, registry, con, full_schema, q, r, ctx, reg, ledger=ledger, episodes=episodes))
                     except (_QTimeout, Exception) as e:  # noqa: BLE001
                         r["learn_error"] = f"{type(e).__name__}: {str(e)[:200]}"
                         print(f"  [{name}] {db_id}#{i:02d} learning step failed: {r['learn_error'][:80]}")
@@ -1011,20 +1006,15 @@ def run_config(name, by_db, *, use_memory, use_guard, tau, model, max_views, db_
             r["online_views"] = max(0, registry.n_views() - len(seed_names))
             r["seed_reuse"] = sum(1 for n in r["reused_names"] if n in seed_names)
             rows.append(r)
-            # Layer 4 (legacy only; the registry credits skills inside `_learn`): learn each reused view's boundary from this question's outcome. GOLD (default) uses the scorer's correctness — an ORACLE signal unavailable in deployment, so it is an upper bound. LABEL-FREE uses `lf_agree` (does the memory-based answer agree with an independent fresh answer?), which needs no labels.
-            if reg is None:
-                if label_free:
-                    good, bad = (r.get("lf_agree") is True), (r.get("lf_agree") is False)
+            if reg is None and r["reused_names"] and r.get("pred_sql"):
+                try:
+                    datasets.run_sql(con, r["pred_sql"])
+                except datasets.ExecError:
+                    r["skill_labels"] = {}
                 else:
-                    good, bad = r["correct"], r["negative_reuse"]
-                for nm in r["reused_names"]:
-                    v = registry.views.get(nm)
-                    if v is None:
-                        continue
-                    if good and q.question not in v.validated_on:
-                        v.validated_on = (v.validated_on + [q.question])[-10:]
-                    elif bad and q.question not in v.counter_examples:
-                        v.counter_examples = (v.counter_examples + [q.question])[-10:]
+                    r["skill_labels"] = evidence.review_reused(
+                        llm, registry, r["reused_names"], q.question, r["pred_sql"], True, "sqlite")
+                r["label_source"] = "llm_judge"
             extra = ""
             if reg is not None:
                 extra = (f" pre={r.get('prefetch_hits', 0)} align={r.get('alignment_calls', 0)} "
@@ -1035,7 +1025,7 @@ def run_config(name, by_db, *, use_memory, use_guard, tau, model, max_views, db_
                   f"route={r.get('architecture_route', 'legacy')} registry={r['registry_views']} "
                   f"ok={int(r['correct'])} tok={r['tokens']}{extra}")
         final_registry_sizes[db_id] = registry.n_views()
-        # POST-RUN SKILL REVIEW: now that this DB's questions are answered, revise each skill's card from what actually happened — the questions where reusing it was CORRECT sharpen `when_to_use`, the ones where it was WRONG become `when_not_to_use` with the reason. Applied uniformly to seeded and online-grown views: a skill is a skill, evidence is evidence.
+        # Revise skill cards from accumulated per-view judgments.
         if skill_review and use_memory:
             from skiewsql import skillify
             nrev = skillify.review_registry_skills(llm, registry, min_evidence=skill_review_min)
@@ -1092,8 +1082,7 @@ def summarize(name, rows, final_registry_sizes, usage_snapshot):
         "prefetch_hits": sum(r.get("prefetch_hits", 0) for r in rows),
         "reuse_executed_count": sum(len(r.get("reuse_executed", [])) for r in rows),
         "negative_reuse_referenced_count": sum(bool(r.get("negative_reuse_referenced")) for r in rows),
-        "causal_negative_reuse_count": sum(bool(r.get("causal_negative_reuse")) for r in rows),
-        "causal_positive_reuse_count": sum(bool(r.get("causal_positive_reuse")) for r in rows),
+        "divergent_reuse_count": sum(bool(r.get("divergent_reuse")) for r in rows),
         "skills_admitted": sum(sum(1 for o in (r.get("admitted") or {}).values() if o.startswith("admitted"))
                                for r in rows),
         "skills_retired": sum(len(r.get("retired", [])) for r in rows),
@@ -1168,13 +1157,10 @@ def main():
                     help="1 = give every ONLINE-generated view a full skill card, and refresh any "
                          "seed view missing one, so seeded and grown views are on equal footing")
     ap.add_argument("--label_free", type=int, default=0,
-                    help="1 = derive reuse evidence WITHOUT gold: cross-check the memory-based "
-                         "answer against an independent fresh answer and use agreement/disagreement "
-                         "as validated_on/counter_example. 0 = gold-derived (ORACLE upper bound)")
+                    help="1 = additionally log agreement with independent SQL for diagnostics. "
+                         "Both settings use LLM judgments for skill feedback.")
     ap.add_argument("--skill_review", type=int, default=0,
-                    help="1 = after each DB, REVISE every skill card from run outcomes: correct "
-                         "reuses sharpen when_to_use, wrong reuses become when_not_to_use. Applied "
-                         "uniformly to seeded and online-grown views")
+                    help="1 = revise skill cards from per-view LLM judgments after each database")
     ap.add_argument("--skill_review_min", type=int, default=1,
                     help="min outcome records a view needs before its card is reviewed")
     ap.add_argument("--reuse_policy", default="aggressive",

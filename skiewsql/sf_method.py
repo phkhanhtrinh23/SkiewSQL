@@ -5,6 +5,7 @@
 Reuses: core.SkillRegistry / ViewSpec / ViewRequest / compose_sql, sqlview.retrieve, agents (rewrite, propose_views, planner, verify_reuse), and SFClient / render_sf_schema / load_sf_tasks / score from spider2sf. Generation of executable SQL (view bodies + final query) is Snowflake-dialect here."""
 from __future__ import annotations
 from skiewsql.prompt_loader import load_prompt
+from skiewsql.evidence import review_reused
 
 EXISTING_VIEWS = load_prompt("shared/existing_views.txt")
 
@@ -350,16 +351,10 @@ def run(n, dbs, verify, sleep, max_views, model, tag, seed_dir="", nxm=False, ma
                     pass                                  # keep the pre-revision query
         correct, serr = (score(df, t) if df is not None else (False, err))
         correct_b = bool(correct)
-        # Layer 4: learn each reused view's boundary from this question's outcome — a correct reuse is a validated_on example. A reuse that led to a wrong answer is a counter_example. Mirrors realrun.py:346-354. The grown registry is persisted per DB below.
-        for nm in reused_names:
-            v = g.views.get(nm)
-            if v is None:
-                continue
-            if correct_b and t["question"] not in v.validated_on:
-                v.validated_on = (v.validated_on + [t["question"]])[-10:]
-            elif (not correct_b) and t["question"] not in v.counter_examples:
-                v.counter_examples = (v.counter_examples + [t["question"]])[-10:]
-        rows.append({"instance_id": t["instance_id"], "db": db, "correct": correct_b,
+        skill_labels = review_reused(llm, g, reused_names, t["question"], composed,
+                                     df is not None, "snowflake")
+        rows.append({"skill_labels": skill_labels, "label_source": "llm_judge",
+                     "instance_id": t["instance_id"], "db": db, "correct": correct_b,
                      "reused": reused, "seed_reused": seed_reused, "generated": gen,
                      "verify_reject": vrej, "sem_revised": revised, "registry_views": g.n_views(),
                      "seed_views": len(sn), "error": err or serr,
